@@ -4,6 +4,7 @@ import {
   BlendCurves,
   BlendHints,
   cameraState,
+  ClearShot,
   FollowZoomExtension,
   HardLockToTargetBody,
   hardLookAt,
@@ -11,6 +12,7 @@ import {
   ImpulseField,
   ImpulseListenerNoise,
   LensExtension,
+  ShotQualityEvaluatorExtension,
   targetPose,
   VirtualCamera,
 } from '@pmndrs/klipp';
@@ -29,7 +31,6 @@ import type { CourseView } from './race/course';
 import { FINISH_LINE } from './race/route';
 import type { TruckPose } from './race/truck';
 import { BASE_TV_SPOTS } from './track/base';
-import { TrackSideCameras } from './TrackSideCameras';
 
 /** The player-selectable shots; `C` cycles through them. */
 export type CameraMode = 'iso' | 'chase' | 'tv';
@@ -63,11 +64,12 @@ const BOOST_CHANNEL = 2;
 const ISO_HIT_GAIN = 0.35;
 
 /**
- * A trackside camera whose sight line to the truck passes this close to scenery counts as blocked, and as this many
- * metres further away than it is.
+ * A trackside camera rates its shot higher the closer the truck, from {@link TV_NEAR} out to {@link TV_FAR} metres, and
+ * at a fifth while its sight line to the truck passes within {@link TV_SIGHT_PAD} of scenery.
  */
 const TV_SIGHT_PAD = 0.35;
-const TV_BLOCKED = 60;
+const TV_NEAR = 6;
+const TV_FAR = 80;
 /** World radius a trackside camera keeps in frame, so the lens zooms as the car gets further away. */
 const TV_FRAME_RADIUS = 3.8;
 /**
@@ -131,8 +133,8 @@ function shotAt(position: readonly number[], lookAt: readonly number[], fov: num
  * - `iso`: the original racer's follow camera, a {@link DioramaBody} at a fixed high three-quarter angle with lead and
  *   a dead zone; it holds still through speed, slides and boosts, and only a hit shakes it a little
  * - `chase`: a {@link ChaseBody} on an arm behind the truck that trails along the road and sees past the scenery
- * - `tv`: broadcast crane cams, a {@link TrackSideCameras} cutting to the closest with a clear view, zooming to keep the
- *   car framed
+ * - `tv`: broadcast crane cams, a {@link ClearShot} cutting to the one that rates its shot best, the closest with a
+ *   clear view, zooming to keep the car framed
  * - `finish`: a low telephoto shot by the line as the player takes the flag
  *
  * On the chase, speed widens the lens ({@link LensExtension}), engine and drift rumble it
@@ -154,7 +156,7 @@ export class CameraRig {
 
   public readonly iso: VirtualCamera;
   public readonly chase: VirtualCamera;
-  public readonly tv: TrackSideCameras;
+  public readonly tv: ClearShot;
   public readonly finish: VirtualCamera;
 
   private readonly _isoBody = new DioramaBody();
@@ -168,6 +170,7 @@ export class CameraRig {
     amplitudeDamping: 0.25,
   });
 
+  private _cranes: VirtualCamera[] = [];
   /** The crane cams' zooms, whose width follows the screen's shape. */
   private readonly _tvZooms: FollowZoomExtension[] = [];
   /** Blend overrides: the game's own, plus any added through {@link addCustomBlends}. */
@@ -208,6 +211,9 @@ export class CameraRig {
       defaultBlend: { curve: BlendCurves.easeInOut, time: 0.9 },
       customBlends: this._blends,
     });
+    this.klipp.obstacles = {
+      cast: (from, to, radius) => occluders.segmentHit(from[0], from[1], from[2], to[0], to[1], to[2], radius),
+    };
 
     // -- iso: the diorama camera. A fixed rotation; the body slides the lens over the ground after the truck.
     const isoRotation = shotAt(DIORAMA_OFFSET, _zero, DIORAMA_FOV).quaternion;
@@ -235,18 +241,13 @@ export class CameraRig {
     this.chase.addNoise(this._chaseRumble);
     this.chase.addNoise(this._impactListener(1, HIT_CHANNEL | BOOST_CHANNEL));
 
-    // -- tv: crane cams that cut to whichever is closest and zoom to keep the car the same size.
-    this.tv = new TrackSideCameras('tv', {
+    // -- tv: crane cams that cut to the best rated and zoom to keep the car the same size.
+    this.tv = new ClearShot('tv', {
       priority: STANDBY_PRIORITY,
       defaultBlend: { curve: BlendCurves.cut, time: 0 },
+      activateAfter: 0.2,
+      minDuration: 1.4,
     });
-    this.tv.score = (crane) => {
-      const car = this._car.position;
-      const p = crane.state.position;
-      const blocked = this.occluders.segmentHit(car[0], car[1], car[2], p[0], p[1], p[2], TV_SIGHT_PAD) < 1;
-
-      return -distanceTo(crane.state, car) - (blocked ? TV_BLOCKED : 0);
-    };
     this.klipp.add(this.tv);
     this.setTvSpots(BASE_TV_SPOTS);
 
@@ -275,8 +276,10 @@ export class CameraRig {
    * @param spots - Each crane's position, x, y and z.
    */
   public setTvSpots(spots: readonly (readonly [number, number, number])[]): void {
+    for (const crane of this._cranes) this.tv.children.remove(crane);
     this._tvZooms.length = 0;
-    this.tv.setShots(spots.map((spot, i) => this._crane(`cam-${i + 1}`, spot)));
+    this._cranes = spots.map((spot, i) => this._crane(`cam-${i + 1}`, spot));
+    for (const crane of this._cranes) this.tv.children.add(crane);
   }
 
   /** The chase's lens this frame, in degrees of vertical field of view. */
@@ -535,8 +538,7 @@ export class CameraRig {
 
   /** A crane cam at `spot`, aimed at the truck, zooming to keep it framed, with a hand on the camera. */
   private _crane(name: string, spot: readonly [number, number, number]): VirtualCamera {
-    // Starts at the spot, so the cut scores it right before it first runs.
-    const camera = new VirtualCamera(name, { initialState: { position: [spot[0], spot[1], spot[2]] } });
+    const camera = new VirtualCamera(name);
     const mount = targetPose.create();
     const zoom = new FollowZoomExtension(this._car, { fovRange: [12, 50], damping: 0 });
 
@@ -546,6 +548,15 @@ export class CameraRig {
     camera.body = new HardLockToTargetBody(mount);
     camera.aim = new HardLookAtAim(this._car);
     camera.addExtension(zoom);
+    camera.addExtension(
+      new ShotQualityEvaluatorExtension({
+        cameraRadius: TV_SIGHT_PAD,
+        optimalDistance: TV_NEAR,
+        nearLimit: 0,
+        farLimit: TV_FAR,
+        maxQualityBoost: 1,
+      }),
+    );
     camera.addNoise(
       new BasicMultiChannelPerlinNoise({
         rotationAmplitude: [0.35, 0.45, 0.15],
@@ -600,10 +611,4 @@ function readMode(): CameraMode {
   } catch {
     return CAMERA_MODES[0];
   }
-}
-
-function distanceTo(state: CameraState, point: readonly number[]): number {
-  const p = state.position;
-
-  return Math.hypot(p[0] - point[0], p[1] - point[1], p[2] - point[2]);
 }
